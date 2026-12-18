@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{self, Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -70,9 +70,16 @@ impl Client {
         let source = root.join("SOURCE");
         fs::create_dir(&source).unwrap();
         // Without this config asm-lsp uses the host architecture.
-        fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/asm-lsp.toml"),
+        fs::write(
             root.join(".asm-lsp.toml"),
+            r#"[default_config]
+assembler = "masm"
+instruction_set = "x86"
+
+[default_config.opts]
+diagnostics = false
+default_diagnostics = false
+"#,
         )
         .unwrap();
         for &(name, text) in files {
@@ -111,7 +118,11 @@ impl Client {
             if name.starts_with("../") {
                 continue; // Installed headers are initially closed.
             }
-            let language = if name.ends_with(".C") { "c" } else { "asm" };
+            let language = if name.ends_with(".C") || name.ends_with(".H") {
+                "c"
+            } else {
+                "asm"
+            };
             client.notify(
                 "textDocument/didOpen",
                 json!({"textDocument": {
@@ -513,6 +524,31 @@ fn clangd_checks_c_after_borland_expressions_and_inline_assembly() {
             .to_lowercase()
             .contains("wrong model"),
         "{errors:?}"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn standalone_header_uses_its_owning_translation_unit() {
+    let mut client = Client::configured(
+        &[
+            ("DEVICE.H", "Port far *device;\r\n"),
+            (
+                "SYSTEM.H",
+                "typedef unsigned int Port;\r\n#include \"DEVICE.H\"\r\n",
+            ),
+        ],
+        json!({"forcedIncludes":{"DEVICE.H":"SYSTEM.H"}}),
+    );
+    let device = client.uri("DEVICE.H");
+    client.expect_definition(at(&device, 0, 1), &client.uri("SYSTEM.H"), 0, 21);
+    let hover = client.request("textDocument/hover", at(&device, 0, 11));
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("4 bytes"),
+        "{hover}"
     );
     client.shutdown();
 }
