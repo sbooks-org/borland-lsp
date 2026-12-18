@@ -1,12 +1,11 @@
+use crate::borland::{Model, Project};
 use crate::index::{Index, Source};
 use anyhow::{Context, Result, bail, ensure};
-use regex::Regex;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::time::SystemTime;
 use url::Url;
 
@@ -76,14 +75,6 @@ fn update(text: &mut String, changes: &Value) -> Result<()> {
     Ok(())
 }
 
-// Mask comments and literals before collecting C tokens for PUBLIC/EXTRN references.
-static C_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?s)//[^\n]*|/\*.*?(?:\*/|\z)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|([A-Za-z_]\w*)"#,
-    )
-    .unwrap()
-});
-
 #[derive(PartialEq, Eq, Clone)]
 enum Stamp {
     Disk(SystemTime, u64),
@@ -93,52 +84,32 @@ struct Buffer {
     text: String,
     generation: u64,
 }
-struct CFile {
-    stamp: Stamp,
-    tokens: HashMap<String, Vec<(usize, usize)>>,
-}
-
-impl CFile {
-    fn parse(stamp: Stamp, text: &str) -> Self {
-        let mut tokens = HashMap::<String, Vec<_>>::new();
-        let (mut line, mut start) = (0, 0);
-        for caps in C_TOKEN.captures_iter(text) {
-            let Some(m) = caps.get(1) else { continue };
-            while let Some(n) = text[start..m.start()].find('\n') {
-                start += n + 1;
-                line += 1;
-            }
-            let col = text[start..m.start()].encode_utf16().count();
-            tokens
-                .entry(m.as_str().to_owned())
-                .or_default()
-                .push((line, col));
-        }
-        Self { stamp, tokens }
-    }
-}
-
 pub struct Workspace {
     pub source: PathBuf,
     pub files: Vec<Source>,
     variants: Vec<(Vec<String>, OnceCell<Index>)>,
     stamps: BTreeMap<PathBuf, Stamp>,
     buffers: HashMap<PathBuf, Buffer>,
-    c_files: HashMap<PathBuf, CFile>,
+    pub c: Project,
+    pub include_paths: Vec<PathBuf>,
+    c_stamps: Vec<(PathBuf, Stamp)>,
     generation: u64,
 }
 
 impl Workspace {
     pub fn new(root: PathBuf, options: &Value) -> Result<Self> {
         let source = root.join(options["source"].as_str().unwrap_or("SOURCE"));
-        let mut common = vec!["__MEDIUM__".to_string()];
+        let model = Model::parse(options["memoryModel"].as_str().unwrap_or("medium"))?;
+        let mut common = vec![model.define()];
+        let include_paths = options["includePaths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|value| root.join(value))
+            .collect();
         if let Some(extra) = options["defines"].as_array() {
-            common.extend(
-                extra
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_ascii_uppercase),
-            );
+            common.extend(extra.iter().filter_map(Value::as_str).map(str::to_owned));
         }
         let mut cga = common.clone();
         cga.push("FITFCGA".into());
@@ -157,11 +128,13 @@ impl Workspace {
         variants.swap(0, active);
         Ok(Self {
             source,
+            c: Project::new(variants[0].clone(), model, options),
+            include_paths,
+            c_stamps: Vec::new(),
             files: Vec::new(),
             variants: variants.into_iter().map(|v| (v, OnceCell::new())).collect(),
             stamps: BTreeMap::new(),
             buffers: HashMap::new(),
-            c_files: HashMap::new(),
             generation: 0,
         })
     }
@@ -191,11 +164,14 @@ impl Workspace {
             }
             "textDocument/didClose" => {
                 self.buffers.remove(file);
-                self.c_files.remove(file);
             }
             _ => {}
         }
         Ok(())
+    }
+
+    pub fn is_open(&self, file: &Path) -> bool {
+        self.buffers.contains_key(file)
     }
 
     pub fn buffer(&self, file: &Path) -> &str {
@@ -220,7 +196,7 @@ impl Workspace {
             }
         }
         for (p, b) in &self.buffers {
-            if select(p) {
+            if select(p) && p.parent() == Some(self.source.as_path()) {
                 paths.insert(p.clone(), Stamp::Open(b.generation));
             }
         }
@@ -318,59 +294,104 @@ impl Workspace {
         Ok((file, index))
     }
 
-    fn c_file(&mut self, file: &Path, stamp: Stamp) -> Result<&CFile> {
-        if self.c_files.get(file).is_none_or(|f| f.stamp != stamp) {
-            let parsed = CFile::parse(stamp, &self.text(file)?);
-            self.c_files.insert(file.to_owned(), parsed);
-        }
-        Ok(&self.c_files[file])
-    }
-    pub fn c_name(&mut self, file: &Path, line: usize, col: usize) -> Result<Option<String>> {
-        let stamp = self.stamp(file)?;
-        let text = self.text(file)?;
-        let Some(row) = text.lines().nth(line) else {
-            return Ok(None);
-        };
-        let mut start = 0;
-        let mut name = String::new();
-        for ch in row.chars() {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
-                name.push(ch);
-            } else {
-                if start + name.len() > col {
-                    break;
-                }
-                start += name.len() + ch.len_utf16();
-                name.clear();
-            }
-        }
-        if col < start || col >= start + name.len() || !self.active().links.contains_key(&name) {
-            return Ok(None);
-        }
-        let found = self
-            .c_file(file, stamp)?
-            .tokens
-            .get(&name)
-            .is_some_and(|tokens| tokens.binary_search(&(line, start)).is_ok());
-        Ok(found.then_some(name))
-    }
-    pub fn c_uses(&mut self, name: &str) -> Result<Vec<Value>> {
-        let mut result = Vec::new();
-        for (file, stamp) in self.paths(is_c)? {
-            if let Some(uses) = self.c_file(&file, stamp)?.tokens.get(name) {
-                let uri = uri(&file)?;
-                for &(line, col) in uses {
-                    result.push(json!({"uri":uri,"range":{"start":{"line":line,"character":col},"end":{"line":line,"character":col+name.len()}}}));
+    pub fn refresh_c(&mut self) -> Result<()> {
+        let mut entries: Vec<_> = self.paths(is_c)?.into_iter().collect();
+        let roots = entries.len();
+        for dir in self.include_paths.iter().filter(|dir| **dir != self.source) {
+            let mut dirs = vec![dir.clone()];
+            while let Some(sub) = dirs.pop() {
+                for entry in fs::read_dir(sub)? {
+                    let entry = entry?;
+                    let file = entry.path();
+                    if entry.file_type()?.is_dir() {
+                        dirs.push(file);
+                    } else if ext(&file) == "H" {
+                        let stamp = self.stamp(&file)?;
+                        entries.push((file, stamp));
+                    }
                 }
             }
         }
-        Ok(result)
+        if self.c_stamps == entries {
+            return Ok(());
+        }
+        if entries
+            .iter()
+            .map(|e| &e.0)
+            .ne(self.c_stamps.iter().map(|e| &e.0))
+        {
+            let mut files = Vec::with_capacity(entries.len());
+            for (path, _) in &entries {
+                let relative = std::iter::once(&self.source)
+                    .chain(&self.include_paths)
+                    .find_map(|dir| path.strip_prefix(dir).ok())
+                    .context("header outside include path")?;
+                files.push(Source {
+                    name: relative.to_string_lossy().into_owned(),
+                    uri: uri(path)?,
+                    // clangd's preamble tracks dirty header sizes. Keep CRLF
+                    // and a final empty line when producing its in-memory view.
+                    lines: self.text(path)?.split('\n').map(str::to_owned).collect(),
+                });
+            }
+            self.c.replace(files, roots);
+        } else {
+            for (i, (path, stamp)) in entries.iter().enumerate() {
+                if self.c_stamps[i].1 == *stamp {
+                    continue;
+                }
+                let text = self.text(path)?;
+                if text
+                    .split('\n')
+                    .ne(self.c.files[i].lines.iter().map(String::as_str))
+                {
+                    self.c.files[i].lines = text.split('\n').map(str::to_owned).collect();
+                    self.c.invalidate(i);
+                }
+            }
+        }
+        self.c_stamps = entries;
+        Ok(())
+    }
+    pub fn c_id(&self, path: &Path) -> Result<usize> {
+        self.c_stamps
+            .iter()
+            .position(|(p, _)| p == path)
+            .context("C source outside workspace")
+    }
+    pub fn clang_flags(&self) -> Vec<String> {
+        let mut flags: Vec<String> = [
+            "-xc",
+            "-std=gnu89",
+            "--target=i386-pc-windows-msvc",
+            "-fms-extensions",
+            "-fasm-blocks",
+            "-D__MSDOS__",
+            "-Dfar=",
+            "-Dnear=",
+            "-Dhuge=",
+            "-D_seg=",
+            "-Dinterrupt=",
+            "-Dpascal=",
+            "-Dcdecl=",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        flags.extend(self.variants[0].0.iter().map(|name| format!("-D{name}")));
+        flags.extend(
+            self.include_paths
+                .iter()
+                .map(|p| format!("-I{}", p.display())),
+        );
+        flags
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[test]
     fn utf16_edit_across_crlf() {
         let mut text = "a\r\n; 𝄞old!".to_string();

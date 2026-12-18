@@ -1,5 +1,5 @@
 [package]
-name = "tasm-lsp"
+name = "borland-lsp"
 version = "0.1.0"
 edition = "2024"
 publish = false

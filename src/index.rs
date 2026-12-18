@@ -113,7 +113,10 @@ impl Index {
                 pending: Vec::new(),
                 values: defines
                     .iter()
-                    .map(|name| (name.to_ascii_uppercase(), Some(1)))
+                    .map(|define| {
+                        let (name, value) = define.split_once('=').unwrap_or((define, "1"));
+                        (name.to_ascii_uppercase(), value.parse().ok())
+                    })
                     .collect(),
             };
             module.expand(root);
@@ -172,7 +175,7 @@ impl Index {
         self.diagnostics
             .entry(site.file)
             .or_default()
-            .push(json!({"range":site.range(),"severity":2,"source":"tasm-lsp","message":message}));
+            .push(json!({"range":site.range(),"severity":2,"source":env!("CARGO_PKG_NAME"),"message":message}));
     }
 
     fn bind(&mut self, site: Site, id: usize) {

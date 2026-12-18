@@ -79,6 +79,7 @@ impl Backend {
     fn start(program: &str, peer: Peer, events: Sender<Result<Event>>) -> Result<Self> {
         let mut child = Self(
             Command::new(program)
+                .args((peer == Peer::Clang).then_some("--use-dirty-headers"))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())

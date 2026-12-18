@@ -1,7 +1,8 @@
+use crate::borland::Query;
 use crate::index::{Index, Site, Source, Symbol, identifier};
 use crate::transport::{Peer, Transport};
 use crate::workspace::{Workspace, is_asm, is_c, path, position};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -12,7 +13,6 @@ enum Pending {
     Init,
     Ignore,
     Symbols(Vec<Value>),
-    References(Vec<Value>, String, bool),
     External(String),
     Complete(Vec<Value>),
 }
@@ -25,6 +25,8 @@ pub struct Server {
     requests: HashMap<Value, (Peer, Value)>,
     sequence: u64,
     caps: HashMap<Peer, Value>,
+    // Projected includes not opened by the client, keyed by their disk path.
+    shadows: HashMap<std::path::PathBuf, String>,
 }
 
 fn reply(io: &mut Transport, id: &Value, result: Value) -> Result<()> {
@@ -44,6 +46,7 @@ impl Server {
             requests: HashMap::new(),
             sequence: 0,
             caps: HashMap::new(),
+            shadows: HashMap::new(),
         }
     }
     pub fn broadcast(&mut self, msg: &Value) -> Result<()> {
@@ -63,7 +66,7 @@ impl Server {
             if let Some(id) = id {
                 self.io.send(Peer::Client,&json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":err.to_string()}}))?;
             } else {
-                eprintln!("tasm-lsp: {err:#}");
+                eprintln!("{}: {err:#}", env!("CARGO_PKG_NAME"));
             }
         }
         Ok(())
@@ -72,6 +75,32 @@ impl Server {
         if let Some(method) = msg["method"].as_str() {
             if peer == Peer::Asm && method == "textDocument/publishDiagnostics" {
                 return Ok(());
+            }
+            if method == "textDocument/publishDiagnostics"
+                && let Some(file) = msg["params"]["uri"].as_str().and_then(path)
+                && self.shadows.contains_key(&file)
+            {
+                return Ok(());
+            }
+            if method == "textDocument/publishDiagnostics"
+                && let Some(ws) = self.workspace.as_ref()
+                && let Some(file) = msg["params"]["uri"].as_str().and_then(path)
+                && is_c(&file)
+                && ws.is_open(&file)
+                && let Ok(root) = ws.c_id(&file)
+                && let Some(items) = msg["params"]["diagnostics"].as_array_mut()
+            {
+                for native in ws.c.diagnostics(root) {
+                    if !items.iter().any(|item| {
+                        item["range"]["start"]["line"] == native["range"]["start"]["line"]
+                            && matches!(
+                                item["code"].as_str(),
+                                Some("pp_hash_error" | "pp_file_not_found")
+                            )
+                    }) {
+                        items.push(native);
+                    }
+                }
             }
             if msg.get("id").is_some() {
                 self.sequence += 1;
@@ -112,7 +141,7 @@ impl Server {
                         }
                     }
                 }
-                msg["result"] = json!({"capabilities":caps,"serverInfo":{"name":"tasm-lsp","version":env!("CARGO_PKG_VERSION")}});
+                msg["result"] = json!({"capabilities":caps,"serverInfo":{"name":env!("CARGO_PKG_NAME"),"version":env!("CARGO_PKG_VERSION")}});
             }
             Some(Pending::External(name)) => {
                 let mut locations = Vec::new();
@@ -130,16 +159,6 @@ impl Server {
             Some(Pending::Symbols(mut items)) => {
                 if let Some(other) = msg["result"].as_array_mut() {
                     items.append(other);
-                }
-                msg["result"] = Value::Array(items);
-            }
-            Some(Pending::References(mut items, name, include)) => {
-                if let Some(other) = msg["result"].as_array_mut()
-                    && !other.is_empty()
-                {
-                    items.append(other);
-                } else if include && let Some(ws) = &mut self.workspace {
-                    items.extend(ws.c_uses(&name)?);
                 }
                 msg["result"] = Value::Array(items);
             }
@@ -183,7 +202,7 @@ impl Server {
                 params["initializationOptions"] = json!({});
                 self.forward(Peer::Asm, &msg, Pending::Init)?;
                 msg["params"]["initializationOptions"] =
-                    json!({"compilationDatabasePath":ws.source});
+                    json!({"compilationDatabasePath":ws.source,"fallbackFlags":ws.clang_flags()});
                 self.workspace = Some(ws);
                 return self.forward(Peer::Clang, &msg, Pending::Init);
             }
@@ -208,7 +227,10 @@ impl Server {
         let Some(uri) = params["textDocument"]["uri"].as_str() else {
             return self.io.send(Peer::Clang, &msg);
         };
-        let Some(file) = path(uri).filter(|p| p.parent() == Some(ws.source.as_path())) else {
+        let Some(file) = path(uri).filter(|p| {
+            p.parent() == Some(ws.source.as_path())
+                || (is_c(p) && ws.include_paths.iter().any(|dir| p.starts_with(dir)))
+        }) else {
             return self.io.send(Peer::Clang, &msg);
         };
         let assembly = is_asm(&file);
@@ -220,45 +242,94 @@ impl Server {
             if assembly {
                 return sync_asm(&mut self.io, ws, &file, method, &msg);
             }
-            if method == "textDocument/didOpen" && is_c(&file) {
-                msg["params"]["textDocument"]["languageId"] = json!("c");
+            if is_c(&file) {
+                ws.refresh_c()?;
+                if let Ok(root) = ws.c_id(&file) {
+                    return sync_c(&mut self.io, &mut self.shadows, ws, root, msg);
+                }
             }
             return self.io.send(Peer::Clang, &msg);
         }
         let (line, col) = position(&params["position"]);
         let include = params["context"]["includeDeclaration"] == true;
         if !assembly {
-            if is_c(&file)
-                && matches!(
+            if !is_c(&file)
+                || !matches!(
                     method,
-                    "textDocument/definition"
+                    "textDocument/hover"
+                        | "textDocument/definition"
                         | "textDocument/implementation"
+                        | "textDocument/declaration"
                         | "textDocument/references"
                         | "textDocument/rename"
                         | "textDocument/prepareRename"
+                        | "textDocument/diagnostic"
                 )
             {
-                ws.refresh()?;
-                if let Some(name) = ws.c_name(&file, line, col)? {
+                return self.io.send(Peer::Clang, &msg);
+            }
+            ws.refresh_c()?;
+            let Ok(root) = ws.c_id(&file) else {
+                return self.io.send(Peer::Clang, &msg);
+            };
+            let id = &msg["id"];
+            match ws.c.query(root, line, col, method, include) {
+                Query::Answer(value) => return reply(&mut self.io, id, value),
+                Query::Instruction(opcode) => return inline_help(&mut self.io, uri, id, &opcode),
+                Query::Clang => {}
+                Query::Link(name, inline_target) => {
+                    ws.refresh()?;
                     let index = ws.active();
-                    let group = &index.links[&name];
-                    match method {
-                        "textDocument/rename" | "textDocument/prepareRename" => {
-                            bail!("Cannot safely rename a C/TASM linkage symbol")
-                        }
-                        "textDocument/references" => {
-                            let extra = locations(sites(index, group, include), &ws.files);
-                            return self.forward(
-                                Peer::Clang,
-                                &msg,
-                                Pending::References(extra, name, include),
-                            );
-                        }
-                        _ => {
-                            let defs = definitions(index, group, &ws.files);
-                            if !defs.is_empty() {
-                                return reply(&mut self.io, &msg["id"], Value::Array(defs));
+                    if let Some(group) = index.links.get(&name) {
+                        match method {
+                            "textDocument/rename" | "textDocument/prepareRename" => {
+                                return reply(
+                                    &mut self.io,
+                                    id,
+                                    linked_rename(
+                                        ws,
+                                        &name,
+                                        uri,
+                                        line,
+                                        col,
+                                        params["newName"].as_str(),
+                                    )?,
+                                );
                             }
+                            "textDocument/references" => {
+                                let mut result = locations(sites(index, group, include), &ws.files);
+                                result.extend(ws.c.locations(&name, false, include));
+                                return reply(&mut self.io, id, Value::Array(result));
+                            }
+                            "textDocument/definition" | "textDocument/implementation" => {
+                                let mut defs = definitions(index, group, &ws.files);
+                                if defs.is_empty() {
+                                    defs = ws.c.locations(&name, true, true);
+                                }
+                                if !defs.is_empty() {
+                                    return reply(&mut self.io, id, Value::Array(defs));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(target) = inline_target {
+                        match method {
+                            "textDocument/definition" | "textDocument/declaration" => {
+                                return reply(
+                                    &mut self.io,
+                                    id,
+                                    json!([target.location(&ws.c.files)]),
+                                );
+                            }
+                            "textDocument/references" => {
+                                return reply(
+                                    &mut self.io,
+                                    id,
+                                    Value::Array(ws.c.locations(&name, false, include)),
+                                );
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -311,12 +382,26 @@ impl Server {
         let result = match method {
             "textDocument/hover" => hover(index, symbol, &ws.files),
             "textDocument/prepareRename" | "textDocument/rename" => {
+                if symbol.linked {
+                    let name = symbol.name.clone();
+                    ws.refresh_c()?;
+                    return reply(
+                        &mut self.io,
+                        id,
+                        linked_rename(ws, &name, uri, line, col, params["newName"].as_str())?,
+                    );
+                }
                 rename(ws, symbol, site, params["newName"].as_str())?
             }
             "textDocument/definition" | "textDocument/implementation" => {
                 let defs = definitions(index, group, &ws.files);
                 if defs.is_empty() {
                     let name = symbol.name.clone();
+                    ws.refresh_c()?;
+                    let native = ws.c.locations(&name, true, true);
+                    if !native.is_empty() {
+                        return reply(&mut self.io, id, Value::Array(native));
+                    }
                     let query = json!({"jsonrpc":"2.0","id":id,"method":"workspace/symbol","params":{"query":name}});
                     return self.forward(Peer::Clang, &query, Pending::External(name));
                 }
@@ -327,7 +412,8 @@ impl Server {
                 let mut hits = locations(sites(index, group, include), &ws.files);
                 if symbol.linked {
                     let name = symbol.name.clone();
-                    hits.extend(ws.c_uses(&name)?);
+                    ws.refresh_c()?;
+                    hits.extend(ws.c.locations(&name, false, include));
                 }
                 Value::Array(hits)
             }
@@ -342,6 +428,160 @@ impl Server {
         };
         reply(&mut self.io, id, result)
     }
+}
+
+// clangd reads includes from disk unless --use-dirty-headers is enabled.
+// Open translated includes first so the initial preamble sees the DOS view.
+fn sync_c(
+    io: &mut Transport,
+    shadows: &mut HashMap<std::path::PathBuf, String>,
+    ws: &Workspace,
+    root: usize,
+    mut msg: Value,
+) -> Result<()> {
+    let file = &ws.c.files[root];
+    let disk = path(&file.uri).context("invalid source URI")?;
+    if msg["method"] == "textDocument/didClose" {
+        io.send(Peer::Clang, &msg)?;
+        if let Some((owner, _)) = ws.c.files.iter().enumerate().find(|&(id, src)| {
+            id != root
+                && path(&src.uri).is_some_and(|p| ws.is_open(&p))
+                && ws.c.clang_dependencies(id).contains(&root)
+        }) {
+            shadow(io, shadows, ws, owner, root)?;
+        }
+        return Ok(());
+    }
+    for dep in ws.c.clang_dependencies(root) {
+        shadow(io, shadows, ws, root, dep)?;
+    }
+    let opening = msg["method"] == "textDocument/didOpen";
+    let params = &mut msg["params"];
+    let view = ws.c.clang_view(root, root);
+    if opening {
+        if shadows.remove(&disk).is_some() {
+            close_shadow(io, &file.uri)?;
+        }
+        params["textDocument"]["languageId"] = json!("c");
+        if let Some(text) = view {
+            params["textDocument"]["text"] = Value::String(text);
+        }
+    } else {
+        // A single edit can change the projected branch or asm span elsewhere.
+        let text = view.unwrap_or_else(|| ws.buffer(&disk).to_owned());
+        params["contentChanges"] = json!([{"text":text}]);
+    }
+    io.send(Peer::Clang, &msg)
+}
+
+fn close_shadow(io: &mut Transport, uri: &str) -> Result<()> {
+    io.send(Peer::Clang,&json!({"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":uri}}}))
+}
+
+fn shadow(
+    io: &mut Transport,
+    shadows: &mut HashMap<std::path::PathBuf, String>,
+    ws: &Workspace,
+    root: usize,
+    id: usize,
+) -> Result<()> {
+    let uri = &ws.c.files[id].uri;
+    let disk = path(uri).context("invalid include URI")?;
+    if ws.is_open(&disk) {
+        return Ok(());
+    }
+    let view = ws.c.clang_view(root, id);
+    if shadows.get(&disk) == view.as_ref() {
+        return Ok(());
+    }
+    if shadows.remove(&disk).is_some() {
+        close_shadow(io, uri)?;
+    }
+    if let Some(text) = view {
+        io.send(
+            Peer::Clang,
+            &json!({"jsonrpc":"2.0","method":"textDocument/didOpen",
+            "params":{"textDocument":{"uri":uri,"version":0,"languageId":"c","text":text}}}),
+        )?;
+        shadows.insert(disk, text);
+    }
+    Ok(())
+}
+
+// Keep the C buffer exclusively in clangd. A short-lived assembly document
+// supplies the backend's actual x86 instruction documentation.
+fn inline_help(io: &mut Transport, uri: &str, id: &Value, opcode: &str) -> Result<()> {
+    let scratch = format!("{uri}.inline.asm");
+    io.send(
+        Peer::Asm,
+        &json!({"jsonrpc":"2.0","method":"textDocument/didOpen",
+        "params":{"textDocument":{"uri":scratch,"version":1,"languageId":"asm","text":opcode}}}),
+    )?;
+    io.send(
+        Peer::Asm,
+        &json!({"jsonrpc":"2.0","id":id,"method":"textDocument/hover",
+        "params":{"textDocument":{"uri":scratch},"position":{"line":0,"character":0}}}),
+    )?;
+    io.send(
+        Peer::Asm,
+        &json!({"jsonrpc":"2.0","method":"textDocument/didClose",
+        "params":{"textDocument":{"uri":scratch}}}),
+    )
+}
+
+fn linked_rename(
+    ws: &Workspace,
+    name: &str,
+    uri: &str,
+    line: usize,
+    col: usize,
+    new: Option<&str>,
+) -> Result<Value> {
+    let mut hits = ws.c.locations(name, false, true);
+    let mut asm = BTreeSet::new();
+    for index in ws.indexes() {
+        if let Some(group) = index.links.get(name) {
+            asm.extend(sites(index, group, true));
+        }
+    }
+    hits.extend(locations(asm, &ws.files));
+    if let Some(new) = new {
+        ensure!(
+            identifier(new) && !new.contains(['@', '$', '?']),
+            "Invalid shared C identifier"
+        );
+        ensure!(
+            !ws.indexes().any(|index| index
+                .symbols
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(new) && s.name != name)),
+            "TASM identifier already exists"
+        );
+        ensure!(
+            ws.c.safe_rename(name, new, &hits),
+            "C name collision or unverified conditional references"
+        );
+        let mut edits = BTreeMap::<String, Vec<Value>>::new();
+        for hit in hits {
+            edits
+                .entry(
+                    hit["uri"]
+                        .as_str()
+                        .context("missing source URI")?
+                        .to_string(),
+                )
+                .or_default()
+                .push(json!({"range":hit["range"],"newText":new}));
+        }
+        return Ok(json!({"changes":edits}));
+    }
+    hits.into_iter()
+        .find(|hit| {
+            let (row, start) = position(&hit["range"]["start"]);
+            hit["uri"] == uri && row == line && (start..start + name.len()).contains(&col)
+        })
+        .map(|mut hit| hit["range"].take())
+        .context("Unresolved linkage symbol")
 }
 
 fn diagnostics(index: &Index, file: usize) -> &[Value] {
