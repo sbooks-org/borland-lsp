@@ -1,0 +1,7 @@
+[default_config]
+assembler = "masm"
+instruction_set = "x86"
+
+[default_config.opts]
+diagnostics = false
+default_diagnostics = false
